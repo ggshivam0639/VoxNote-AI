@@ -1,0 +1,17 @@
+# runtime
+fastapi
+uvicorn[standard]
+python-multipart
+faster-whisper
+av<16  # av 19 dropped the metadata_errors kwarg faster-whisper passes
+python-docx
+psutil
+httpx
+
+# desktop
+PySide6
+pyaudiowpatch
+pywin32
+
+# tests
+pytest

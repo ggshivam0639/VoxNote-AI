@@ -1,0 +1,38 @@
+# Python & tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & secrets
+.env
+backend/.env
+*.env.local
+
+# Local runtime data, databases, audio & models
+backend/data/
+data/
+models/
+exports/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.webm
+*.bin
+*.onnx
+
+# Logs & OS files
+*.log
+Thumbs.db
+.DS_Store
+
