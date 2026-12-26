@@ -1,4 +1,6 @@
 """Thin HTTP client for the local VoxNote backend."""
+import os
+import re
 from pathlib import Path
 
 import httpx
@@ -9,8 +11,9 @@ class ApiError(Exception):
 
 
 class Api:
-    def __init__(self, base: str = "http://127.0.0.1:8000/api/v1"):
-        self.client = httpx.Client(base_url=base, timeout=180)
+    def __init__(self, base: str | None = None):
+        resolved = base or os.getenv("VOXNOTE_API_URL", "http://127.0.0.1:8000/api/v1")
+        self.client = httpx.Client(base_url=resolved, timeout=180)
 
     def _ok(self, response: httpx.Response) -> httpx.Response:
         if response.status_code >= 400:
@@ -51,8 +54,9 @@ class Api:
     def export(self, meeting_id: str, fmt: str) -> tuple[bytes, str]:
         response = self._ok(self.client.get(f"/meetings/{meeting_id}/export",
                                             params={"format": fmt}))
-        name = response.headers.get("content-disposition", f"meeting.{fmt}")
-        name = name.split('filename="')[-1].rstrip('"') or f"meeting.{fmt}"
+        header = response.headers.get("content-disposition", "")
+        match = re.search(r'filename="([^"]+)"', header)
+        name = Path(match.group(1)).name if match else f"meeting.{fmt}"
         return response.content, name
 
     def delete(self, meeting_id: str) -> None:

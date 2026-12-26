@@ -3,17 +3,15 @@
 One window: record (mic + optional system audio), transcribe via the local
 backend, read the transcript, generate minutes, export, and insert text into
 the focused application.
-
-shortcut: network calls run on the UI thread. They are localhost and fast,
-but a cloud MoM call can block the window for a few seconds. Move Api calls
-to a QThread once that becomes noticeable.
 """
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
@@ -24,10 +22,59 @@ from api_client import Api, ApiError
 from capture import Recorder, has_loopback
 from injector import insert_text
 
+POLL_INTERVAL_MS = 1500
+POLL_TIMEOUT_SEC = 600
+POLL_MAX_FAILURES = 5
+
 
 def clock(seconds: float) -> str:
     s = int(seconds)
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def should_allow_reprocess(meeting: dict | None) -> bool:
+    """Allow re-transcribing completed meetings and retrying eligible failed ones."""
+    if not meeting:
+        return False
+    status = meeting.get("status")
+    if status == "processing":
+        return False
+    if meeting.get("segments"):
+        return True
+    return status == "failed"
+
+
+def cleanup_temp_files(paths: list[str], folder: Path | None) -> None:
+    """Remove uploaded temp WAV files and delete the session folder only if empty."""
+    for path_str in paths:
+        try:
+            Path(path_str).unlink(missing_ok=True)
+        except OSError:
+            pass
+    if folder is not None:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
+
+class Worker(QThread):
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable[[], Any], parent=None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn()
+        except ApiError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.succeeded.emit(result)
 
 
 class MainWindow(QMainWindow):
@@ -39,13 +86,23 @@ class MainWindow(QMainWindow):
         self.api = Api()
         self.current_id: str | None = None
         self.recording = False
+        self.uploading = False
         self.mic: Recorder | None = None
         self.system: Recorder | None = None
+        self._temp_folder: Path | None = None
         self.meeting: dict | None = None
+        self._workers: set[Worker] = set()
+        self._poll_started: float = 0.0
+        self._poll_failures: int = 0
+        self._poll_in_flight: bool = False
 
         self.poll = QTimer(self)
-        self.poll.setInterval(1500)
+        self.poll.setInterval(POLL_INTERVAL_MS)
         self.poll.timeout.connect(self.tick)
+
+        self.capture_watch = QTimer(self)
+        self.capture_watch.setInterval(1000)
+        self.capture_watch.timeout.connect(self._check_capture_errors)
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -124,39 +181,75 @@ class MainWindow(QMainWindow):
         self.refresh_list()
         self.update_buttons()
 
+    def _run_async(
+        self,
+        fn: Callable[[], Any],
+        on_success: Callable[[Any], None],
+        on_error: Callable[[str], None] | None = None,
+    ) -> Worker:
+        worker = Worker(fn, self)
+        self._workers.add(worker)
+
+        def _cleanup() -> None:
+            self._workers.discard(worker)
+            worker.deleteLater()
+
+        worker.succeeded.connect(on_success)
+        if on_error is not None:
+            worker.failed.connect(on_error)
+        else:
+            worker.failed.connect(self.set_status)
+        worker.finished.connect(_cleanup)
+        worker.start()
+        return worker
+
+    def _start_polling(self) -> None:
+        self._poll_started = time.monotonic()
+        self._poll_failures = 0
+        self.poll.start()
+
     # --- library ---------------------------------------------------------
 
     def refresh_list(self) -> None:
-        try:
-            meetings = self.api.meetings(self.search.text().strip())
-        except ApiError as exc:
-            self.set_status(f"Backend offline: {exc}")
-            return
-        self.list.clear()
-        for meeting in meetings:
-            item = QListWidgetItem(f"{meeting['title']}  ·  {meeting['status']}")
-            item.setData(Qt.ItemDataRole.UserRole, meeting["id"])
-            self.list.addItem(item)
-            if meeting["id"] == self.current_id:
-                self.list.setCurrentItem(item)
-        self.set_status(f"{len(meetings)} meeting(s)")
+        query = self.search.text().strip()
+
+        def _on_ok(meetings: list[dict]) -> None:
+            self.list.blockSignals(True)
+            self.list.clear()
+            for meeting in meetings:
+                item = QListWidgetItem(f"{meeting['title']}  ·  {meeting['status']}")
+                item.setData(Qt.ItemDataRole.UserRole, meeting["id"])
+                self.list.addItem(item)
+                if meeting["id"] == self.current_id:
+                    self.list.setCurrentItem(item)
+            self.list.blockSignals(False)
+            self.set_status(f"{len(meetings)} meeting(s)")
+
+        self._run_async(
+            lambda: self.api.meetings(query),
+            _on_ok,
+            lambda err: self.set_status(f"Backend offline: {err}"),
+        )
 
     def on_select(self, current: QListWidgetItem | None, _previous=None) -> None:
-        if current is None:
+        if current is None or self.recording or self.uploading:
             return
         self.current_id = current.data(Qt.ItemDataRole.UserRole)
         self.load_current()
 
     def load_current(self) -> None:
-        if not self.current_id:
+        mid = self.current_id
+        if not mid:
             return
-        try:
-            self.meeting = self.api.meeting(self.current_id)
-        except ApiError as exc:
-            self.set_status(str(exc))
-            return
-        self.render(self.meeting)
-        self.update_buttons()
+
+        def _on_ok(meeting: dict) -> None:
+            if self.current_id != mid:
+                return
+            self.meeting = meeting
+            self.render(meeting)
+            self.update_buttons()
+
+        self._run_async(lambda: self.api.meeting(mid), _on_ok, self.set_status)
 
     def render(self, meeting: dict) -> None:
         lines = [meeting["title"], f"Status: {meeting['status']}"]
@@ -194,15 +287,19 @@ class MainWindow(QMainWindow):
 
     def update_buttons(self) -> None:
         has_segments = bool(self.meeting and self.meeting.get("segments"))
-        busy = bool(self.meeting and self.meeting.get("status") == "processing")
+        busy = self.uploading or bool(self.meeting and self.meeting.get("status") == "processing")
         for button in (self.insert_button, self.copy_button,
                        self.md_button, self.docx_button):
-            button.setEnabled(has_segments)
-        self.mom_button.setEnabled(has_segments and not busy)
-        self.reprocess_button.setEnabled(has_segments and not busy)
-        self.delete_button.setEnabled(self.current_id is not None)
+            button.setEnabled(has_segments and not self.recording and not self.uploading)
+        self.mom_button.setEnabled(has_segments and not busy and not self.recording)
+        self.reprocess_button.setEnabled(
+            should_allow_reprocess(self.meeting) and not self.recording and not self.uploading
+        )
+        self.delete_button.setEnabled(
+            self.current_id is not None and not self.recording and not self.uploading
+        )
         self.record_button.setText("■ Stop" if self.recording else "● Record")
-        self.record_button.setEnabled(not busy or self.recording)
+        self.record_button.setEnabled(self.recording or (not busy and not self.uploading))
 
     # --- recording -------------------------------------------------------
 
@@ -212,7 +309,18 @@ class MainWindow(QMainWindow):
         else:
             self.start_recording()
 
+    def _check_capture_errors(self) -> None:
+        errors = []
+        if self.mic and self.mic.error:
+            errors.append(f"Mic: {self.mic.error}")
+        if self.system and self.system.error:
+            errors.append(f"System audio: {self.system.error}")
+        if errors:
+            self.set_status("Capture error — " + "; ".join(errors))
+
     def start_recording(self) -> None:
+        if self.uploading:
+            return
         if not self.consent_box.isChecked():
             QMessageBox.warning(self, "Consent required",
                                 "Confirm that participants are informed before recording.")
@@ -221,66 +329,179 @@ class MainWindow(QMainWindow):
             self.system_box.setChecked(False)
             QMessageBox.information(self, "System audio unavailable",
                                     "No WASAPI loopback device found. Recording microphone only.")
-        title = f"Meeting {datetime.now():%Y-%m-%d %H:%M}"
-        try:
-            self.current_id = self.api.create_meeting(
-                title, consent=True, language=self.language.currentData())
-        except ApiError as exc:
-            QMessageBox.critical(self, "Backend error", str(exc))
-            return
 
-        folder = Path(tempfile.gettempdir()) / "voxnote" / self.current_id
-        folder.mkdir(parents=True, exist_ok=True)
-        self.mic = Recorder("mic", str(folder / "mic.wav"))
-        self.mic.start()
-        self.system = None
-        if self.system_box.isChecked():
+        title = f"Meeting {datetime.now():%Y-%m-%d %H:%M}"
+        lang = self.language.currentData()
+        use_system = self.system_box.isChecked()
+        self.record_button.setEnabled(False)
+        self.set_status("Starting recording…")
+
+        def _on_created(mid: str) -> None:
+            folder = Path(tempfile.gettempdir()) / "voxnote" / mid
             try:
-                self.system = Recorder("system", str(folder / "system.wav"))
-                self.system.start()
+                folder.mkdir(parents=True, exist_ok=True)
+                mic = Recorder("mic", str(folder / "mic.wav"))
+                mic.start()
             except Exception as exc:
+                self.mic = None
                 self.system = None
-                self.set_status(f"System audio failed: {exc}")
-        self.recording = True
-        self.set_status("Recording…")
-        self.update_buttons()
+                self.recording = False
+                self._temp_folder = None
+                # Clean up empty orphaned meeting created before mic failure.
+                self._run_async(lambda: self.api.delete(mid), lambda _: None, lambda _: None)
+                self.set_status("Microphone failed")
+                self.update_buttons()
+                QMessageBox.critical(self, "Recording failed",
+                                     f"Could not start microphone recording:\n{exc}")
+                return
+
+            system = None
+            sys_warning = None
+            if use_system:
+                try:
+                    system = Recorder("system", str(folder / "system.wav"))
+                    system.start()
+                except Exception as exc:
+                    system = None
+                    sys_warning = f"System audio failed (mic only): {exc}"
+
+            self.current_id = mid
+            self.meeting = {"id": mid, "title": title, "status": "recording", "segments": []}
+            self.mic = mic
+            self.system = system
+            self._temp_folder = folder
+            self.recording = True
+            self.capture_watch.start()
+            self.set_status(sys_warning or "Recording…")
+            self.update_buttons()
+
+        def _on_create_err(err: str) -> None:
+            self.set_status("Ready")
+            self.update_buttons()
+            QMessageBox.critical(self, "Backend error", err)
+
+        self._run_async(
+            lambda: self.api.create_meeting(title, consent=True, language=lang),
+            _on_created,
+            _on_create_err,
+        )
 
     def stop_recording(self) -> None:
         self.recording = False
         self.poll.stop()
-        self.record_button.setEnabled(False)
-        try:
-            if self.mic:
-                self.mic.stop()
-                self.api.upload(self.current_id, self.mic.path, "mic")
-            if self.system:
-                self.system.stop()
-                self.api.upload(self.current_id, self.system.path, "system")
-            self.api.process(self.current_id)
-            self.set_status("Transcribing…")
-            self.poll.start()
-        except ApiError as exc:
-            QMessageBox.critical(self, "Upload failed", str(exc))
-            self.set_status("Failed")
-        finally:
-            self.record_button.setEnabled(True)
-            self.update_buttons()
+        self.capture_watch.stop()
+        self.uploading = True
+        self.update_buttons()
+        self.set_status("Stopping & uploading…")
 
-    def tick(self) -> None:
-        if not self.current_id:
-            self.poll.stop()
+        mid = self.current_id
+        mic, system = self.mic, self.system
+        folder = self._temp_folder
+        self.mic = None
+        self.system = None
+        self._temp_folder = None
+
+        capture_errors: list[str] = []
+        uploads: list[tuple[str, str]] = []
+        if mic is not None:
+            try:
+                mic.stop()
+            except Exception as exc:
+                capture_errors.append(f"Mic stop error: {exc}")
+            if mic.error:
+                capture_errors.append(f"Mic capture error: {mic.error}")
+            mic_path = Path(mic.path)
+            if mic_path.is_file() and mic_path.stat().st_size > 0:
+                uploads.append((str(mic_path), "mic"))
+        if system is not None:
+            try:
+                system.stop()
+            except Exception as exc:
+                capture_errors.append(f"System stop error: {exc}")
+            if system.error:
+                capture_errors.append(f"System capture error: {system.error}")
+            sys_path = Path(system.path)
+            if sys_path.is_file() and sys_path.stat().st_size > 0:
+                uploads.append((str(sys_path), "system"))
+
+        if not mid or not uploads:
+            self.uploading = False
+            self.set_status("No audio captured")
+            self.update_buttons()
+            if capture_errors:
+                QMessageBox.warning(self, "Recording issue", "\n".join(capture_errors))
             return
-        try:
-            meeting = self.api.meeting(self.current_id)
-        except ApiError:
-            return
-        if meeting["status"] in ("completed", "failed"):
-            self.poll.stop()
-            self.meeting = meeting
-            self.render(meeting)
+
+        if capture_errors:
+            QMessageBox.warning(
+                self,
+                "Audio capture warning",
+                "Recording ended with capture warnings:\n" + "\n".join(capture_errors),
+            )
+
+        def _upload_and_process() -> list[str]:
+            uploaded_paths: list[str] = []
+            for path, channel in uploads:
+                self.api.upload(mid, path, channel)
+                uploaded_paths.append(path)
+            self.api.process(mid)
+            return uploaded_paths
+
+        def _on_ok(uploaded_paths: list[str]) -> None:
+            cleanup_temp_files(uploaded_paths, folder)
+            self.uploading = False
+            self.meeting = {**(self.meeting or {"id": mid, "segments": []}), "status": "processing"}
+            self.set_status("Transcribing…")
+            self._start_polling()
             self.update_buttons()
             self.refresh_list()
-            self.set_status(f"Done: {meeting['status']}")
+
+        def _on_err(err: str) -> None:
+            self.uploading = False
+            self.meeting = {**(self.meeting or {"id": mid, "segments": []}), "status": "failed"}
+            self.set_status("Upload failed")
+            self.update_buttons()
+            kept = f"\nTemp files kept at: {folder}" if folder else ""
+            QMessageBox.critical(self, "Upload failed", f"{err}{kept}")
+
+        self._run_async(_upload_and_process, _on_ok, _on_err)
+
+    def tick(self) -> None:
+        mid = self.current_id
+        if not mid:
+            self.poll.stop()
+            return
+        if time.monotonic() - self._poll_started > POLL_TIMEOUT_SEC:
+            self.poll.stop()
+            self.set_status("Transcription timed out. Click Refresh or Re-transcribe.")
+            return
+        if self._poll_in_flight:
+            return
+        self._poll_in_flight = True
+
+        def _on_ok(meeting: dict) -> None:
+            self._poll_in_flight = False
+            self._poll_failures = 0
+            if self.current_id != mid:
+                return
+            if meeting["status"] in ("completed", "failed"):
+                self.poll.stop()
+                self.meeting = meeting
+                self.render(meeting)
+                self.update_buttons()
+                self.refresh_list()
+                self.set_status(f"Done: {meeting['status']}")
+
+        def _on_err(err: str) -> None:
+            self._poll_in_flight = False
+            self._poll_failures += 1
+            if self._poll_failures >= POLL_MAX_FAILURES:
+                self.poll.stop()
+                self.set_status(f"Lost connection while polling: {err}")
+            else:
+                self.set_status(f"Polling retry ({self._poll_failures}/{POLL_MAX_FAILURES}): {err}")
+
+        self._run_async(lambda: self.api.meeting(mid), _on_ok, _on_err)
 
     # --- actions ---------------------------------------------------------
 
@@ -295,67 +516,97 @@ class MainWindow(QMainWindow):
         text = self.plain_transcript()
         self.hide()
         QApplication.processEvents()
-        insert_text(text)
+        ok = insert_text(text)
         self.show()
+        self.set_status("Text inserted" if ok else "Clipboard unavailable; copy manually")
 
     def copy_transcript(self) -> None:
         QApplication.clipboard().setText(self.plain_transcript())
         self.set_status("Transcript copied")
 
     def generate_mom(self) -> None:
-        if not self.current_id:
+        mid = self.current_id
+        if not mid:
             return
+        self.mom_button.setEnabled(False)
         self.set_status("Generating minutes…")
-        try:
-            self.api.mom(self.current_id)
-        except ApiError as exc:
-            QMessageBox.critical(self, "Minutes failed", str(exc))
-        self.load_current()
-        self.set_status("Minutes ready")
+
+        def _on_ok(_mom: dict) -> None:
+            self.load_current()
+            self.set_status("Minutes ready")
+
+        def _on_err(err: str) -> None:
+            self.update_buttons()
+            self.set_status("Minutes failed")
+            QMessageBox.critical(self, "Minutes failed", err)
+
+        self._run_async(lambda: self.api.mom(mid), _on_ok, _on_err)
 
     def reprocess(self) -> None:
-        if not self.current_id:
+        mid = self.current_id
+        if not mid:
             return
         mode = self.language.currentData()
-        try:
-            self.api.process(self.current_id, language=mode)
-        except ApiError as exc:
-            QMessageBox.critical(self, "Re-transcribe failed", str(exc))
-            return
+        self.reprocess_button.setEnabled(False)
         self.set_status(f"Re-transcribing ({mode})…")
-        self.poll.start()
-        self.update_buttons()
+
+        def _on_ok(_: Any) -> None:
+            if self.meeting and self.current_id == mid:
+                self.meeting["status"] = "processing"
+            self._start_polling()
+            self.update_buttons()
+
+        def _on_err(err: str) -> None:
+            self.update_buttons()
+            self.set_status("Re-transcribe failed")
+            QMessageBox.critical(self, "Re-transcribe failed", err)
+
+        self._run_async(lambda: self.api.process(mid, language=mode), _on_ok, _on_err)
 
     def export(self, fmt: str) -> None:
-        if not self.current_id:
+        mid = self.current_id
+        if not mid:
             return
-        try:
-            payload, suggested = self.api.export(self.current_id, fmt)
-        except ApiError as exc:
-            QMessageBox.critical(self, "Export failed", str(exc))
-            return
-        path, _ = QFileDialog.getSaveFileName(self, "Save export", suggested)
-        if path:
-            Path(path).write_bytes(payload)
-            self.set_status(f"Saved {Path(path).name}")
+        self.set_status(f"Exporting {fmt.upper()}…")
+
+        def _on_ok(result: tuple[bytes, str]) -> None:
+            payload, suggested = result
+            path, _ = QFileDialog.getSaveFileName(self, "Save export", suggested)
+            if path:
+                Path(path).write_bytes(payload)
+                self.set_status(f"Saved {Path(path).name}")
+            else:
+                self.set_status("Export cancelled")
+
+        def _on_err(err: str) -> None:
+            self.set_status("Export failed")
+            QMessageBox.critical(self, "Export failed", err)
+
+        self._run_async(lambda: self.api.export(mid, fmt), _on_ok, _on_err)
 
     def delete_meeting(self) -> None:
-        if not self.current_id:
+        mid = self.current_id
+        if not mid:
             return
         confirm = QMessageBox.question(self, "Delete meeting",
                                        "Delete the meeting, transcript, minutes and audio?")
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        try:
-            self.api.delete(self.current_id)
-        except ApiError as exc:
-            QMessageBox.critical(self, "Delete failed", str(exc))
-            return
-        self.current_id = None
-        self.meeting = None
-        self.text.clear()
-        self.refresh_list()
-        self.update_buttons()
+        self.delete_button.setEnabled(False)
+
+        def _on_ok(_: Any) -> None:
+            self.poll.stop()
+            self.current_id = None
+            self.meeting = None
+            self.text.clear()
+            self.refresh_list()
+            self.update_buttons()
+
+        def _on_err(err: str) -> None:
+            self.update_buttons()
+            QMessageBox.critical(self, "Delete failed", err)
+
+        self._run_async(lambda: self.api.delete(mid), _on_ok, _on_err)
 
     def set_status(self, message: str) -> None:
         self.status.setText(message)

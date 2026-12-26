@@ -23,8 +23,21 @@ def _send_ctrl_v() -> None:
     user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
 
+def _open_clipboard_with_retry(retries: int = 5, delay: float = 0.02) -> bool:
+    for attempt in range(retries):
+        try:
+            win32clipboard.OpenClipboard()
+            return True
+        except Exception:
+            if attempt == retries - 1:
+                return False
+            time.sleep(delay)
+    return False
+
+
 def _read_clipboard() -> str | None:
-    win32clipboard.OpenClipboard()
+    if not _open_clipboard_with_retry():
+        return None
     try:
         if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
             return win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
@@ -35,20 +48,25 @@ def _read_clipboard() -> str | None:
         win32clipboard.CloseClipboard()
 
 
-def _write_clipboard(text: str) -> None:
-    win32clipboard.OpenClipboard()
+def _write_clipboard(text: str) -> bool:
+    if not _open_clipboard_with_retry():
+        return False
     try:
         win32clipboard.EmptyClipboard()
         win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
+        return True
+    except Exception:
+        return False
     finally:
         win32clipboard.CloseClipboard()
 
 
-def insert_text(text: str) -> None:
+def insert_text(text: str) -> bool:
     if not text.strip():
-        return
+        return False
     original = _read_clipboard()
-    _write_clipboard(text)
+    if not _write_clipboard(text):
+        return False
     sequence = ctypes.windll.user32.GetClipboardSequenceNumber()
     time.sleep(0.05)
     _send_ctrl_v()
@@ -56,3 +74,4 @@ def insert_text(text: str) -> None:
     # only restore if the user has not copied something in the meantime
     if original is not None and ctypes.windll.user32.GetClipboardSequenceNumber() == sequence:
         _write_clipboard(original)
+    return True

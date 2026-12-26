@@ -46,26 +46,48 @@ class Recorder:
 
     def start(self) -> None:
         pa = pyaudio.PyAudio()
-        if self.channel == "system":
-            info = pa.get_default_wasapi_loopback()
-            rate = int(info["defaultSampleRate"])
-            channels = max(1, int(info["maxInputChannels"]))
-            stream = pa.open(format=pyaudio.paInt16, channels=channels, rate=rate,
-                             input=True, input_device_index=info["index"],
-                             frames_per_buffer=1024)
-        else:
-            info = pa.get_default_input_device_info()
-            rate = int(info["defaultSampleRate"])
-            channels = 1
-            stream = pa.open(format=pyaudio.paInt16, channels=channels, rate=rate,
-                             input=True, frames_per_buffer=1024)
+        stream = None
+        wav = None
+        try:
+            if self.channel == "system":
+                info = pa.get_default_wasapi_loopback()
+                rate = int(info["defaultSampleRate"])
+                channels = max(1, int(info["maxInputChannels"]))
+                stream = pa.open(format=pyaudio.paInt16, channels=channels, rate=rate,
+                                 input=True, input_device_index=info["index"],
+                                 frames_per_buffer=1024)
+            else:
+                info = pa.get_default_input_device_info()
+                rate = int(info["defaultSampleRate"])
+                channels = 1
+                stream = pa.open(format=pyaudio.paInt16, channels=channels, rate=rate,
+                                 input=True, frames_per_buffer=1024)
 
-        self._pa, self._stream = pa, stream
+            wav = wave.open(self.path, "wb")
+            wav.setnchannels(channels)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+        except Exception:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            if wav is not None:
+                try:
+                    wav.close()
+                except Exception:
+                    pass
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+            raise
+
+        self._pa, self._stream, self._wav = pa, stream, wav
         self.rate = rate
-        self._wav = wave.open(self.path, "wb")
-        self._wav.setnchannels(channels)
-        self._wav.setsampwidth(2)
-        self._wav.setframerate(rate)
+        self.error = None
+        self._stop.clear()
 
         def pump() -> None:
             while not self._stop.is_set():
@@ -74,7 +96,11 @@ class Recorder:
                 except Exception as exc:
                     self.error = str(exc)
                     break
-                self._wav.writeframes(data)
+                try:
+                    wav.writeframes(data)
+                except Exception as exc:
+                    self.error = str(exc)
+                    break
 
         self._thread = threading.Thread(target=pump, daemon=True)
         self._thread.start()
@@ -83,14 +109,23 @@ class Recorder:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
-        try:
-            self._stream.stop_stream()
-            self._stream.close()
-        except Exception:
-            pass
-        try:
-            self._wav.close()
-            self._pa.terminate()
-        except Exception:
-            pass
+        if self._stream is not None:
+            try:
+                self._stream.stop_stream()
+                self._stream.close()
+            except Exception:
+                pass
+        if self._wav is not None:
+            try:
+                self._wav.close()
+            except Exception:
+                pass
+        if self._pa is not None:
+            try:
+                self._pa.terminate()
+            except Exception:
+                pass
         self._thread = None
+        self._stream = None
+        self._wav = None
+        self._pa = None
