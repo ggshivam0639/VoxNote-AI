@@ -1,2 +1,7 @@
+$VenvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    Write-Error "Virtual environment python not found at $VenvPython. Run: py -3.12 -m venv .venv"
+    exit 1
+}
 Set-Location (Join-Path $PSScriptRoot "desktop")
-python main.py
+& $VenvPython main.py
