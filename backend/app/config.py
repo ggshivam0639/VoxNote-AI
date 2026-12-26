@@ -31,6 +31,14 @@ EXPORT_DIR = DATA_DIR / "exports"
 
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8000"))
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000")
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in _raw_origins.split(",")
+    if origin.strip() and origin.strip() != "*"
+]
 ASR_MODEL_SIZE = os.getenv("ASR_MODEL_SIZE", "small")
 # Model for Hinglish/Hindi auto-detect. Defaults to the fast model; set to
 # "large-v3-turbo" (or a local CT2 directory) for accurate Hindi/Hinglish.

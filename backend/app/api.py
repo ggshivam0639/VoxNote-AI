@@ -9,9 +9,9 @@ import shutil
 from pathlib import Path
 
 import psutil
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import asr, db, export, llm
 from .audio import InvalidAudio, check_size, probe
@@ -24,8 +24,12 @@ router = APIRouter(prefix="/api/v1")
 ALLOWED_SUFFIXES = {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".webm"}
 
 
-def fail(status: int, code: str, message: str):
-    raise HTTPException(status_code=status, detail={"code": code, "message": message})
+def fail(status: int, code: str, message: str, headers: dict[str, str] | None = None):
+    raise HTTPException(
+        status_code=status,
+        detail={"code": code, "message": message},
+        headers=headers,
+    )
 
 
 async def _save_upload(file: UploadFile, dest: Path) -> tuple[int, Path]:
@@ -54,6 +58,10 @@ async def _store(mid: str, file: UploadFile, channel: str) -> None:
         duration = probe(str(dest))
     except InvalidAudio as exc:
         dest.unlink(missing_ok=True)
+        try:
+            folder.rmdir()  # clean up only if empty
+        except OSError:
+            pass
         fail(422, "AUDIO_INVALID", str(exc))
     db.add_recording(mid, channel, str(dest), duration, size)
 
@@ -106,7 +114,12 @@ def _start(mid: str) -> None:
         fail(409, "ALREADY_PROCESSING", "This meeting is already queued or processing.")
     if not result:
         db.set_status(mid, prev_status, prev_error)
-        fail(503, "ASR_QUEUE_FULL", "Transcription queue is at capacity. Retry shortly.")
+        fail(
+            503,
+            "ASR_QUEUE_FULL",
+            "Transcription queue is at capacity. Retry shortly.",
+            headers={"Retry-After": "5"},
+        )
     db.set_status(mid, "processing")
 
 
@@ -128,10 +141,10 @@ async def dictation_transcribe(file: UploadFile = File(...), language: str | Non
 
 
 class NewMeeting(BaseModel):
-    title: str = "Meeting"
-    kind: str = "meeting"
+    title: str = Field(default="Meeting", max_length=200)
+    kind: str = Field(default="meeting", max_length=32)
     consent: bool = False
-    language: str | None = None
+    language: str | None = Field(default=None, max_length=32)
 
 
 @router.post("/meetings", status_code=201)
@@ -165,7 +178,8 @@ async def process(mid: str, language: str | None = None):
 
 
 @router.get("/meetings")
-async def meetings(q: str = "", limit: int = 50):
+async def meetings(q: str = Query(default="", max_length=200),
+                   limit: int = Query(default=50, ge=1, le=200)):
     return db.list_meetings(q, limit)
 
 
@@ -175,10 +189,10 @@ async def get_meeting(mid: str):
 
 
 @router.patch("/meetings/{mid}")
-async def rename_meeting(mid: str, title: str = Form(...)):
+async def rename_meeting(mid: str, title: str = Form(..., min_length=1, max_length=200)):
     _require_meeting(mid)
-    db.rename(mid, title)
-    return {"meeting_id": mid, "title": title}
+    db.rename(mid, title.strip())
+    return {"meeting_id": mid, "title": title.strip()}
 
 
 @router.delete("/meetings/{mid}", status_code=204)
@@ -193,7 +207,7 @@ async def delete_meeting(mid: str):
 
 
 @router.patch("/meetings/{mid}/segments/{seg_id}")
-async def edit_segment(mid: str, seg_id: str, text: str = Form(...)):
+async def edit_segment(mid: str, seg_id: str, text: str = Form(..., max_length=20000)):
     _require_meeting(mid)
     if not db.edit_segment(seg_id, text, meeting_id=mid):
         fail(404, "SEGMENT_NOT_FOUND", "segment not found in this meeting")
@@ -230,8 +244,8 @@ async def export_meeting(mid: str, format: str = "md"):
 # --- personal dictionary -------------------------------------------------
 
 class DictEntry(BaseModel):
-    term: str
-    preferred_form: str
+    term: str = Field(..., min_length=1, max_length=120)
+    preferred_form: str = Field(..., min_length=1, max_length=120)
 
 
 @router.get("/dictionary")
@@ -241,7 +255,11 @@ async def list_dictionary():
 
 @router.post("/dictionary", status_code=201)
 async def add_dictionary(entry: DictEntry):
-    entry_id = db.add_dictionary(entry.term.strip(), entry.preferred_form.strip())
+    term = entry.term.strip()
+    preferred = entry.preferred_form.strip()
+    if not term or not preferred:
+        fail(422, "INVALID_DICTIONARY_ENTRY", "term and preferred_form must not be blank")
+    entry_id = db.add_dictionary(term, preferred)
     return {"ok": True, "id": entry_id}
 
 
@@ -259,7 +277,7 @@ async def health():
     return {
         "status": "ok",
         "ram_mb": round(process.memory_info().rss / 1024 / 1024, 1),
-        "cpu_percent": psutil.cpu_percent(interval=0.1),
+        "cpu_percent": psutil.cpu_percent(interval=None),
         "asr_loaded": asr.is_loaded(),
         "queue_depth": asr.depth(),
         "counts": db.health(),

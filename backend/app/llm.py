@@ -8,10 +8,13 @@ Both paths obey the same rule: never invent an owner, deadline or decision.
 Anything inferred is flagged needs_review.
 """
 import json
+import logging
 import re
 from collections import Counter
 
 from . import config
+
+logger = logging.getLogger(__name__)
 
 # Patterns are deliberately stricter than a bare "will": "we will use Python"
 # is a plan, not an action item.
@@ -211,5 +214,5 @@ def generate_mom(segments: list[dict], title: str) -> dict:
         try:
             return cloud_mom(segments, title)
         except Exception as exc:  # never lose the demo to a provider outage
-            print(f"[llm] cloud MoM failed ({exc}); using heuristic")
+            logger.warning("Cloud MoM failed (%s); falling back to heuristic", type(exc).__name__)
     return heuristic_mom(segments, title)
