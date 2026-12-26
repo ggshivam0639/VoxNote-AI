@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 from contextlib import asynccontextmanager
 
@@ -12,13 +13,26 @@ from . import asr, db
 from .api import router
 from .config import HOST, PORT
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    recovered = db.recover_stuck_meetings()
+    if recovered:
+        logger.warning("Recovered %d meeting(s) stuck in 'processing' state", recovered)
+    asr.init_queue()
     worker = asyncio.create_task(asr.worker())
-    yield
-    worker.cancel()
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+        asr.reset_queue()
 
 
 app = FastAPI(title="VoxNote AI", version="0.1.0", lifespan=lifespan)

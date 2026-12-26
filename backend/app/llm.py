@@ -46,11 +46,16 @@ def ts(seconds: float) -> str:
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
+def _effective_text(seg: dict) -> str:
+    """Prefer user-edited text over raw ASR output everywhere."""
+    return (seg.get("edited_text") or seg.get("text") or "").strip()
+
+
 def _units(segments: list[dict]) -> list[tuple[float, str]]:
     """Merge segments that were cut mid-sentence, keeping the first start time."""
     units: list[tuple[float, str]] = []
     for seg in segments:
-        text = (seg.get("text") or "").strip()
+        text = _effective_text(seg)
         if not text:
             continue
         if units and not re.search(r"[.!?।]\s*$", units[-1][1]):
@@ -170,8 +175,8 @@ def cloud_mom(segments: list[dict], title: str) -> dict:
     import httpx
 
     transcript = "\n".join(
-        f"[{ts(s['start_sec'])}] {s.get('speaker') or 'Speaker'}: {s['text']}"
-        for s in segments)
+        f"[{ts(s['start_sec'])}] {s.get('speaker') or 'Speaker'}: {_effective_text(s)}"
+        for s in segments if _effective_text(s))
     # shortcut: single request capped at ~24k chars; upgrade to map-reduce
     # chunks when real long meetings (>1h) are transcribed.
     transcript = transcript[:24000]

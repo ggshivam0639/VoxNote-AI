@@ -4,6 +4,7 @@ CPU-only target (Ryzen 5 7520U, 16 GB). Inference runs in a single worker
 thread so the event loop and HTTP requests never block.
 """
 import asyncio
+import logging
 import math
 import os
 import re
@@ -12,9 +13,28 @@ from faster_whisper import WhisperModel
 
 from .config import ASR_MODEL_HINGLISH, ASR_MODEL_SIZE, MODELS_DIR, QUEUE_MAX
 
+logger = logging.getLogger(__name__)
+
 _models: dict[str, WhisperModel] = {}
 queue: asyncio.Queue | None = None
 active_job: str | None = None
+_queued_ids: set[str] = set()
+
+
+def init_queue() -> asyncio.Queue:
+    """Create the bounded ASR queue before the server begins accepting requests."""
+    global queue
+    if queue is None:
+        queue = asyncio.Queue(maxsize=QUEUE_MAX)
+    return queue
+
+
+def reset_queue() -> None:
+    """Reset queue state (primarily for tests and clean shutdown)."""
+    global queue, active_job
+    queue = None
+    active_job = None
+    _queued_ids.clear()
 
 
 def is_loaded() -> bool:
@@ -86,31 +106,47 @@ async def transcribe(path: str, prompt: str | None = None,
     return await asyncio.to_thread(_run, path, prompt, language, task)
 
 
-def enqueue(job) -> bool:
-    """Queue a zero-argument coroutine factory. Returns False when full."""
+def is_pending(job_id: str) -> bool:
+    return job_id in _queued_ids or active_job == job_id
+
+
+def enqueue(job, job_id: str | None = None) -> str | bool:
+    """Queue a zero-argument coroutine factory.
+
+    Returns:
+      - True if newly queued (preserves backward-compatible truthy check)
+      - "duplicate" if job_id is already queued or running
+      - False if the queue is at capacity
+    """
     global queue
     if queue is None:
         raise RuntimeError("queue not started")
+    if job_id is not None and is_pending(job_id):
+        return "duplicate"
     try:
-        queue.put_nowait(job)
+        queue.put_nowait((job_id, job))
+        if job_id is not None:
+            _queued_ids.add(job_id)
         return True
     except asyncio.QueueFull:
         return False
 
 
 async def worker() -> None:
-    global queue, active_job
-    queue = asyncio.Queue(maxsize=QUEUE_MAX)
+    global active_job
+    q = init_queue()
     while True:
-        job = await queue.get()
-        active_job = getattr(job, "__name__", "job")
+        job_id, job = await q.get()
+        active_job = job_id or getattr(job, "__name__", "job")
         try:
             await job()
-        except Exception as exc:  # job records its own failure state in the DB
-            print(f"[asr] job failed: {exc}")
+        except Exception:  # job records its own failure state in the DB
+            logger.exception("ASR job %s failed", active_job)
         finally:
+            if job_id is not None:
+                _queued_ids.discard(job_id)
             active_job = None
-            queue.task_done()
+            q.task_done()
 
 
 def depth() -> int:

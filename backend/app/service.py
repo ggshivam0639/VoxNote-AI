@@ -17,6 +17,21 @@ LANGUAGE_CODES = {
 # Hindi/Marathi/Auto used to be offered. Stored meetings still carry those
 # values, so route them through the one Indic mode we still support.
 LEGACY_MODES = {"hindi": "hinglish", "marathi": "hinglish", "auto": "hinglish"}
+ALLOWED_LANGUAGES = frozenset(
+    set(LANGUAGE_CODES) | set(LEGACY_MODES) | {"hi", "en", "mr"}
+)
+ALLOWED_CHANNELS = frozenset({"mic", "system", "upload"})
+CHANNEL_LABELS = {
+    "mic": "You",
+    "system": "Remote",
+    "upload": "Speaker",
+}
+
+
+def is_valid_language(mode: str | None) -> bool:
+    if mode is None:
+        return True
+    return mode.strip().lower() in ALLOWED_LANGUAGES
 
 
 def normalize_mode(mode: str | None) -> str:
@@ -69,7 +84,7 @@ def apply_dictionary(text: str, entries: list[dict]) -> str:
         if len(term) < 3 or term == preferred:
             continue
         pattern = rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])"
-        text = re.sub(pattern, preferred, text, flags=re.IGNORECASE)
+        text = re.sub(pattern, lambda _m, p=preferred: p, text, flags=re.IGNORECASE)
     return text
 
 
@@ -90,7 +105,7 @@ async def process_meeting(meeting_id: str) -> None:
         for rec in recs:
             found, _language, _duration = await asr.transcribe(
                 rec["path"], prompt=prompt, language=language, task=task)
-            label = "You" if rec["channel"] == "mic" else "Remote"
+            label = CHANNEL_LABELS.get(rec["channel"], "Speaker")
             for seg in found:
                 seg["speaker"] = label
                 if romanise:

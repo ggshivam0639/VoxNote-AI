@@ -4,6 +4,7 @@ shortcut: no JWT/login. Upgrade to the token flow in the spec before binding
 to 0.0.0.0 or exposing the server on a LAN.
 """
 import asyncio
+import logging
 import shutil
 from pathlib import Path
 
@@ -15,8 +16,9 @@ from pydantic import BaseModel
 from . import asr, db, export, llm
 from .audio import InvalidAudio, check_size, probe
 from .config import AUDIO_DIR, MAX_UPLOAD_BYTES
-from .service import process_meeting
+from .service import ALLOWED_CHANNELS, is_valid_language, process_meeting
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1")
 
 ALLOWED_SUFFIXES = {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".webm"}
@@ -63,26 +65,65 @@ def _require_meeting(mid: str) -> dict:
     return meeting
 
 
+def _validate_language(language: str | None) -> str | None:
+    if language is None or language == "":
+        return None
+    normalized = language.strip().lower()
+    if not is_valid_language(normalized):
+        fail(422, "INVALID_LANGUAGE", f"unsupported language mode: {normalized}")
+    return normalized
+
+
+def _validate_channel(channel: str) -> str:
+    normalized = (channel or "").strip().lower()
+    if normalized not in ALLOWED_CHANNELS:
+        fail(422, "INVALID_CHANNEL", f"unsupported channel: {normalized or 'none'}")
+    return normalized
+
+
+def _safe_unlink(path_str: str) -> None:
+    try:
+        target = Path(path_str).resolve()
+        audio_root = AUDIO_DIR.resolve()
+        if not target.is_relative_to(audio_root):
+            logger.warning("Refusing to unlink path outside AUDIO_DIR: %s", target)
+            return
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("Failed to remove audio file %s: %s", path_str, exc)
+
+
 def _start(mid: str) -> None:
-    db.set_status(mid, "processing")
-    if not asr.enqueue(lambda: process_meeting(mid)):
-        db.set_status(mid, "failed", "ASR queue full")
+    if asr.is_pending(mid):
+        fail(409, "ALREADY_PROCESSING", "This meeting is already queued or processing.")
+    if not db.recordings(mid):
+        fail(422, "NO_RECORDINGS", "upload at least one recording before processing")
+    prev_meeting = db.get_meeting(mid)
+    prev_status = prev_meeting["status"] if prev_meeting else "recording"
+    prev_error = prev_meeting["error"] if prev_meeting else None
+    result = asr.enqueue(lambda: process_meeting(mid), job_id=mid)
+    if result == "duplicate":
+        fail(409, "ALREADY_PROCESSING", "This meeting is already queued or processing.")
+    if not result:
+        db.set_status(mid, prev_status, prev_error)
         fail(503, "ASR_QUEUE_FULL", "Transcription queue is at capacity. Retry shortly.")
+    db.set_status(mid, "processing")
 
 
 # --- transcription -------------------------------------------------------
 
 @router.post("/dictation/transcribe", status_code=202)
 async def dictation_transcribe(file: UploadFile = File(...), language: str | None = Form(None)):
+    lang = _validate_language(language)
     mid = db.create_meeting("dictation", Path(file.filename or "Dictation").stem,
-                            consent=True, language=language or None)
+                            consent=True, language=lang)
     try:
-        await _store(mid, file, "mic")
+        await _store(mid, file, "upload")
+        _start(mid)
     except HTTPException:
         shutil.rmtree(AUDIO_DIR / mid, ignore_errors=True)
         db.delete_meeting(mid)
         raise
-    _start(mid)
     return {"meeting_id": mid, "status": "processing"}
 
 
@@ -95,25 +136,30 @@ class NewMeeting(BaseModel):
 
 @router.post("/meetings", status_code=201)
 async def create_meeting(body: NewMeeting):
+    if body.kind not in ("meeting", "dictation", "upload"):
+        fail(422, "INVALID_KIND", f"unsupported meeting kind: {body.kind}")
     if body.kind == "meeting" and not body.consent:
         fail(422, "CONSENT_REQUIRED", "consent must be acknowledged before recording a meeting")
-    mid = db.create_meeting(body.kind, body.title, consent=body.consent,
-                            language=body.language)
+    lang = _validate_language(body.language)
+    mid = db.create_meeting(body.kind, body.title, consent=body.consent, language=lang)
     return {"meeting_id": mid, "status": "recording"}
 
 
 @router.post("/meetings/{mid}/recordings", status_code=201)
 async def upload_recording(mid: str, file: UploadFile = File(...), channel: str = Form("mic")):
     _require_meeting(mid)
-    await _store(mid, file, channel if channel in ("mic", "system") else "mic")
+    valid_channel = _validate_channel(channel)
+    await _store(mid, file, valid_channel)
     return {"meeting_id": mid, "status": "recording"}
 
 
 @router.post("/meetings/{mid}/process", status_code=202)
 async def process(mid: str, language: str | None = None):
     _require_meeting(mid)
-    if language:
-        db.set_language(mid, language)
+    if language is not None:
+        lang = _validate_language(language)
+        if lang:
+            db.set_language(mid, lang)
     _start(mid)
     return {"meeting_id": mid, "status": "processing"}
 
@@ -138,15 +184,19 @@ async def rename_meeting(mid: str, title: str = Form(...)):
 @router.delete("/meetings/{mid}", status_code=204)
 async def delete_meeting(mid: str):
     _require_meeting(mid)
-    for path in db.delete_meeting(mid):
-        Path(path).unlink(missing_ok=True)
-    shutil.rmtree(AUDIO_DIR / mid, ignore_errors=True)
+    paths = db.delete_meeting(mid)
+    for path in paths:
+        _safe_unlink(path)
+    folder = (AUDIO_DIR / mid).resolve()
+    if folder.is_relative_to(AUDIO_DIR.resolve()):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 @router.patch("/meetings/{mid}/segments/{seg_id}")
 async def edit_segment(mid: str, seg_id: str, text: str = Form(...)):
     _require_meeting(mid)
-    db.edit_segment(seg_id, text)
+    if not db.edit_segment(seg_id, text, meeting_id=mid):
+        fail(404, "SEGMENT_NOT_FOUND", "segment not found in this meeting")
     return {"segment_id": seg_id}
 
 
@@ -191,13 +241,14 @@ async def list_dictionary():
 
 @router.post("/dictionary", status_code=201)
 async def add_dictionary(entry: DictEntry):
-    db.add_dictionary(entry.term.strip(), entry.preferred_form.strip())
-    return {"ok": True}
+    entry_id = db.add_dictionary(entry.term.strip(), entry.preferred_form.strip())
+    return {"ok": True, "id": entry_id}
 
 
 @router.delete("/dictionary/{entry_id}", status_code=204)
 async def delete_dictionary(entry_id: str):
-    db.delete_dictionary(entry_id)
+    if not db.delete_dictionary(entry_id):
+        fail(404, "DICTIONARY_ENTRY_NOT_FOUND", "dictionary entry not found")
 
 
 # --- system --------------------------------------------------------------
